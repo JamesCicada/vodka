@@ -11173,6 +11173,7 @@ impl Host {
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_SPANS: std::cell::RefCell<FastMap<usize, (usize, usize)>> = std::cell::RefCell::new(FastMap::default());
             static SUBMIT_RANGES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
@@ -11182,7 +11183,8 @@ impl Host {
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
-        let mut batch = Batch::default();
+        let mut batch = SUBMIT_BATCH.take();
+        batch.clear();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -11612,6 +11614,8 @@ impl Host {
             SUBMIT_PRELUDE.set(prelude);
             ends.clear();
             SUBMIT_ENDS.set(ends);
+            batch.clear();
+            SUBMIT_BATCH.set(batch);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -11873,6 +11877,8 @@ impl Host {
         SUBMIT_PRELUDE.set(prelude);
         ends.clear();
         SUBMIT_ENDS.set(ends);
+        batch.clear();
+        SUBMIT_BATCH.set(batch);
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_ends(lock, before);
@@ -13981,8 +13987,8 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     crate::safecopy::count_step(made, read.how(), len);
                     drop(read);
-                    // With the submission's one asking: the journal learns it.
-                    crate::watch::wrote(dst, len);
+                    // With the submission's one asking: the journal learns it (coalesced before next refresh).
+                    batch.note_wrote(dst, len);
                     len
                 }
                 &Step::Fill(dst, src, len, made) => {
@@ -14161,7 +14167,29 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
+    /// Deferred `watch::wrote` page ranges accumulated across consecutive `Step::Copy` steps.
+    wrote: Vec<(usize, usize)>,
+}
+
+impl Batch {
+    fn clear(&mut self) {
+        self.flush_wrote();
+        self.refreshes.clear();
+        self.index.clear();
+    }
+
+    fn note_wrote(&mut self, at: usize, len: usize) {
+        if len > 0 {
+            self.wrote.push((at, len));
+        }
+    }
+
+    fn flush_wrote(&mut self) {
+        if !self.wrote.is_empty() {
+            crate::watch::wrote_batch(&mut self.wrote);
+        }
+    }
 }
 
 /// What a batch has gathered for one copy.
@@ -14241,6 +14269,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.flush_wrote();
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -14306,6 +14335,10 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        if self.refreshes.is_empty() {
+            return;
+        }
+        self.flush_wrote();
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
